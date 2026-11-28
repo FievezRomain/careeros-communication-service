@@ -10,15 +10,25 @@ import pytest
 from sqlalchemy import URL, Engine, create_engine, inspect
 from sqlalchemy.engine import make_url
 
+from careeros_communication.adapters.in_app import InAppDelivery
 from careeros_communication.adapters.postgresql.migrations.runner import (
     SqlMigrations,
     message_versions,
 )
 from careeros_communication.adapters.postgresql.store import SqlDrafts
+from careeros_communication.application.delivery import (
+    ApproveMessage,
+    Arrived,
+    Deliveries,
+    DeliverMessage,
+    DeliveryReceipt,
+    Outcome,
+)
 from careeros_communication.application.drafts import (
     Actor,
     CreateDraft,
     Drafts,
+    Preview,
     ReviseDraft,
     VersionConflict,
 )
@@ -89,3 +99,74 @@ def test_concurrent_edit_replays_a_single_immutable_version(engine: Engine) -> N
     assert drafts.preview(OWNER, first.draft_id, 1) == first
     with pytest.raises(VersionConflict):
         drafts.revise(OWNER, first.draft_id, updated, "another-edit-0001")
+
+
+def test_delivery_migration_keeps_existing_draft_on_rollback(engine: Engine) -> None:
+    migrations = SqlMigrations(engine)
+    migrations.apply_pending()
+    drafts = Drafts(SqlDrafts(engine), lambda: datetime.now(UTC))
+    created, _ = drafts.create(
+        OWNER, CreateDraft.model_validate({"message": MESSAGE}), "existing-draft-0001"
+    )
+    migrations.downgrade(to_drafts=True)
+    assert not inspect(engine).has_table("message_deliveries")
+    assert not migrations.verify()
+    assert drafts.preview(OWNER, created.draft_id, 1) == created
+    migrations.apply_pending()
+    assert migrations.verify()
+
+
+def test_concurrent_confirmations_share_one_inbox_message(engine: Engine) -> None:
+    SqlMigrations(engine).apply_pending()
+    registry = SqlDrafts(engine)
+    actor = OWNER.model_copy(
+        update={"scopes": OWNER.scopes | {"messages:drafts:approve", "messages:drafts:deliver"}}
+    )
+    instant = datetime.now(UTC)
+
+    def now() -> datetime:
+        return instant
+
+    calls: list[UUID] = []
+
+    class CountingAdapter(InAppDelivery):
+        def deliver(self, actor: Actor, preview: Preview) -> Outcome:
+            calls.append(preview.draft_id)
+            return super().deliver(actor, preview)
+
+    deliveries = Deliveries(registry, CountingAdapter(), now)
+    message = {
+        **MESSAGE,
+        "recipients": [{"reference": str(actor.account_id), "displayName": "Synthetic"}],
+    }
+    preview, _ = Drafts(registry, now).create(
+        actor,
+        CreateDraft.model_validate({"message": message}),
+        "delivery-draft-0001",
+    )
+    approval, _ = deliveries.approve(
+        actor,
+        preview.draft_id,
+        1,
+        ApproveMessage.model_validate({"approved": True, "contentSha256": preview.content_sha256}),
+        "delivery-approve-0001",
+        UUID(int=51),
+    )
+    command = DeliverMessage.model_validate(
+        {"confirmed": True, "approvalId": str(approval.approval_id)}
+    )
+    barrier = Barrier(2, timeout=10)
+
+    def deliver(number: int) -> tuple[DeliveryReceipt, bool]:
+        barrier.wait()
+        return deliveries.deliver(
+            actor, preview.draft_id, 1, command, "delivery-replay-0001", UUID(int=number)
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(deliver, [100, 101])
+    assert first[0] == second[0] and {first[1], second[1]} == {False, True}
+    assert calls == [preview.draft_id]
+    result = first[0].outcome
+    assert isinstance(result, Arrived)
+    assert deliveries.inbox(actor, result.in_app_message_id).message == preview.message
