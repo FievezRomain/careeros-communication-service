@@ -25,3 +25,6 @@ __pycache__/
 .vscode/
 .DS_Store
 Thumbs.db
+.mypy_cache/
+.ruff_cache/
+.careeros-workspace/
