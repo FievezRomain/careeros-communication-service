@@ -1,0 +1,237 @@
+import json
+import logging
+import re
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from typing import Annotated, Protocol, cast
+from uuid import UUID, uuid4
+
+from fastapi import Depends, FastAPI, Path, Request, Response
+from fastapi.exceptions import RequestValidationError
+from starlette.exceptions import HTTPException
+from starlette.responses import JSONResponse
+
+from careeros_communication.application.drafts import (
+    Actor,
+    CreateDraft,
+    Denied,
+    DependencyUnavailable,
+    Drafts,
+    NotFound,
+    Preview,
+    ReplayConflict,
+    ReviseDraft,
+    VersionConflict,
+)
+from careeros_communication.application.startup import StartCommunication
+from careeros_communication.domain.message import Contract
+
+logger = logging.getLogger("careeros.communication")
+PATH = "/v1/message-drafts"
+KEY = re.compile(r"[A-Za-z0-9._:-]{16,128}")
+
+
+class Identity(Protocol):
+    def verify(self, token: str) -> Actor: ...
+
+
+class Problem(Contract):
+    type: str
+    title: str
+    status: int
+    detail: str
+    instance: str
+    code: str
+    correlation_id: UUID
+
+
+class AuthenticationRequired(Exception):
+    pass
+
+
+class InvalidKey(Exception):
+    pass
+
+
+FAILURES: dict[type[Exception], tuple[int, str, str]] = {
+    AuthenticationRequired: (401, "UNAUTHENTICATED", "A valid bearer token is required."),
+    Denied: (403, "FORBIDDEN", "The account lacks the required scope."),
+    NotFound: (404, "NOT_FOUND", "The requested draft version is unavailable."),
+    VersionConflict: (409, "DRAFT_VERSION_CONFLICT", "Revise from the current draft version."),
+    ReplayConflict: (409, "IDEMPOTENCY_KEY_REUSED", "Use a new key for a different request."),
+    InvalidKey: (400, "INVALID_IDEMPOTENCY_KEY", "Provide one valid Idempotency-Key header."),
+    DependencyUnavailable: (
+        503,
+        "UNAVAILABLE",
+        "The communication service is temporarily unavailable.",
+    ),
+}
+
+
+def idempotency_key(request: Request) -> str:
+    keys = request.headers.getlist("Idempotency-Key")
+    if len(keys) != 1 or not KEY.fullmatch(keys[0]):
+        raise InvalidKey
+    return keys[0]
+
+
+def correlation(request: Request) -> UUID:
+    value: object = request.state.correlation_id
+    if not isinstance(value, UUID):
+        raise RuntimeError("correlation was not initialized")
+    return value
+
+
+def problem(request: Request, status: int, code: str, detail: str) -> JSONResponse:
+    item = Problem(
+        type=f"urn:careeros:problem:{code.lower().replace('_', '-')}",
+        title=code.replace("_", " ").capitalize(),
+        status=status,
+        detail=detail,
+        instance=f"urn:uuid:{uuid4()}",
+        code=code,
+        correlation_id=correlation(request),
+    )
+    return JSONResponse(
+        item.model_dump(mode="json", by_alias=True),
+        status_code=status,
+        media_type="application/problem+json",
+        headers={"WWW-Authenticate": "Bearer"} if status == 401 else None,
+    )
+
+
+async def known_failure(request: Request, exc: Exception) -> JSONResponse:
+    return problem(request, *FAILURES[type(exc)])
+
+
+async def invalid_request(request: Request, exc: Exception) -> JSONResponse:
+    errors = cast(RequestValidationError, exc).errors()
+    malformed = any(
+        error["type"] == "json_invalid" or error["loc"][0] == "path" for error in errors
+    )
+    if malformed:
+        return problem(request, 400, "MALFORMED_REQUEST", "The request syntax is invalid.")
+    return problem(request, 422, "VALIDATION_FAILED", "One or more fields are invalid.")
+
+
+async def http_failure(request: Request, error: Exception) -> JSONResponse:
+    exc = cast(HTTPException, error)
+    if exc.status_code == 405:
+        response = problem(request, 405, "METHOD_NOT_ALLOWED", "This method is unavailable.")
+        if exc.headers and "Allow" in exc.headers:
+            response.headers["Allow"] = exc.headers["Allow"]
+        return response
+    return problem(request, exc.status_code, "NOT_FOUND", "The requested resource is unavailable.")
+
+
+def create_app(
+    drafts: Drafts, startup: StartCommunication, identity: Identity, close: Callable[[], None]
+) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        try:
+            startup.run()
+            app.state.ready = True
+            yield
+        finally:
+            app.state.ready = False
+            close()
+
+    app = FastAPI(
+        title="CareerOS Communication API",
+        version="1.0.0",
+        lifespan=lifespan,
+        openapi_url=None,
+    )
+    app.state.ready = False
+    for failure in FAILURES:
+        app.add_exception_handler(failure, known_failure)
+    app.add_exception_handler(RequestValidationError, invalid_request)
+    app.add_exception_handler(HTTPException, http_failure)
+
+    @app.middleware("http")
+    async def observed(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        values = request.headers.getlist("X-Correlation-ID")
+        try:
+            trace = UUID(values[0]) if len(values) == 1 else uuid4()
+        except ValueError:
+            trace = uuid4()
+        request.state.correlation_id = trace
+        try:
+            response = await call_next(request)
+        except Exception:
+            response = problem(request, 500, "INTERNAL_ERROR", "An unexpected error occurred.")
+        response.headers["X-Correlation-ID"] = str(trace)
+        response.headers["Cache-Control"] = "no-store"
+        logger.info(
+            json.dumps(
+                {
+                    "service": "communication-service",
+                    "correlationId": str(trace),
+                    "status": response.status_code,
+                }
+            )
+        )
+        return response
+
+    def authenticate(request: Request) -> Actor:
+        values = request.headers.getlist("Authorization")
+        if len(values) != 1:
+            raise AuthenticationRequired
+        scheme, _, token = values[0].partition(" ")
+        if scheme.casefold() != "bearer" or not token or any(char.isspace() for char in token):
+            raise AuthenticationRequired
+        try:
+            return identity.verify(token)
+        except ValueError:
+            raise AuthenticationRequired from None
+
+    @app.get("/healthz")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/readyz")
+    def ready(request: Request) -> JSONResponse:
+        if app.state.ready:
+            return JSONResponse({"status": "ready"})
+        return problem(request, 503, "UNAVAILABLE", "The communication service is starting.")
+
+    def created(response: Response, result: tuple[Preview, bool]) -> Preview:
+        preview, replayed = result
+        response.headers["Location"] = (
+            f"{PATH}/{preview.draft_id}/versions/{preview.version}/preview"
+        )
+        if replayed:
+            response.headers["Idempotency-Replayed"] = "true"
+        return preview
+
+    @app.post(PATH, status_code=201)
+    def create_draft(
+        request: Request,
+        response: Response,
+        command: CreateDraft,
+        actor: Annotated[Actor, Depends(authenticate)],
+    ) -> Preview:
+        return created(response, drafts.create(actor, command, idempotency_key(request)))
+
+    @app.post(f"{PATH}/{{draft_id}}/versions", status_code=201)
+    def revise_draft(
+        request: Request,
+        response: Response,
+        draft_id: UUID,
+        command: ReviseDraft,
+        actor: Annotated[Actor, Depends(authenticate)],
+    ) -> Preview:
+        return created(response, drafts.revise(actor, draft_id, command, idempotency_key(request)))
+
+    @app.get(f"{PATH}/{{draft_id}}/versions/{{version}}/preview")
+    def preview(
+        draft_id: UUID,
+        version: Annotated[int, Path(ge=1, le=2**31 - 1)],
+        actor: Annotated[Actor, Depends(authenticate)],
+    ) -> Preview:
+        return drafts.preview(actor, draft_id, version)
+
+    return app
