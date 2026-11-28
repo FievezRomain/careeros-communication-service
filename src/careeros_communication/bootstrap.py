@@ -8,12 +8,14 @@ from pydantic import AnyHttpUrl, Field, field_validator
 from sqlalchemy import create_engine
 
 from careeros_communication.adapters.http import create_app
+from careeros_communication.adapters.in_app import InAppDelivery
 from careeros_communication.adapters.oidc import OidcVerifier
 from careeros_communication.adapters.postgresql.migrations.runner import (
     DatabaseSettings,
     SqlMigrations,
 )
 from careeros_communication.adapters.postgresql.store import SqlDrafts
+from careeros_communication.application.delivery import Deliveries
 from careeros_communication.application.drafts import Drafts
 from careeros_communication.application.startup import StartCommunication
 
@@ -55,5 +57,15 @@ def create() -> FastAPI:
         str(config.oidc_issuer).rstrip("/"),
         config.oidc_audience,
     )
-    drafts = Drafts(SqlDrafts(engine), lambda: datetime.now(UTC))
-    return create_app(drafts, StartCommunication(SqlMigrations(engine)), identity, engine.dispose)
+    registry = SqlDrafts(engine)
+
+    def now() -> datetime:
+        return datetime.now(UTC)
+
+    return create_app(
+        Drafts(registry, now),
+        StartCommunication(SqlMigrations(engine)),
+        identity,
+        engine.dispose,
+        deliveries=Deliveries(registry, InAppDelivery(), now),
+    )

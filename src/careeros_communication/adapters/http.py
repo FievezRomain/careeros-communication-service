@@ -11,6 +11,17 @@ from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
 
+from careeros_communication.application.delivery import (
+    Approval,
+    ApprovalAlreadyRecorded,
+    ApprovalMismatch,
+    ApproveMessage,
+    Deliveries,
+    DeliverMessage,
+    DeliveryAlreadyRecorded,
+    DeliveryReceipt,
+    InboxMessage,
+)
 from careeros_communication.application.drafts import (
     Actor,
     CreateDraft,
@@ -56,9 +67,20 @@ class InvalidKey(Exception):
 FAILURES: dict[type[Exception], tuple[int, str, str]] = {
     AuthenticationRequired: (401, "UNAUTHENTICATED", "A valid bearer token is required."),
     Denied: (403, "FORBIDDEN", "The account lacks the required scope."),
-    NotFound: (404, "NOT_FOUND", "The requested draft version is unavailable."),
-    VersionConflict: (409, "DRAFT_VERSION_CONFLICT", "Revise from the current draft version."),
+    NotFound: (404, "NOT_FOUND", "The requested resource is unavailable."),
+    VersionConflict: (409, "DRAFT_VERSION_CONFLICT", "Use the current draft version."),
     ReplayConflict: (409, "IDEMPOTENCY_KEY_REUSED", "Use a new key for a different request."),
+    ApprovalMismatch: (409, "APPROVAL_MISMATCH", "Approve the exact message version and digest."),
+    ApprovalAlreadyRecorded: (
+        409,
+        "APPROVAL_ALREADY_RECORDED",
+        "This version already has an approval.",
+    ),
+    DeliveryAlreadyRecorded: (
+        409,
+        "DELIVERY_ALREADY_RECORDED",
+        "This approved version already has a recorded delivery result.",
+    ),
     InvalidKey: (400, "INVALID_IDEMPOTENCY_KEY", "Provide one valid Idempotency-Key header."),
     DependencyUnavailable: (
         503,
@@ -125,7 +147,12 @@ async def http_failure(request: Request, error: Exception) -> JSONResponse:
 
 
 def create_app(
-    drafts: Drafts, startup: StartCommunication, identity: Identity, close: Callable[[], None]
+    drafts: Drafts,
+    startup: StartCommunication,
+    identity: Identity,
+    close: Callable[[], None],
+    *,
+    deliveries: Deliveries | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -198,13 +225,16 @@ def create_app(
             return JSONResponse({"status": "ready"})
         return problem(request, 503, "UNAVAILABLE", "The communication service is starting.")
 
-    def created(response: Response, result: tuple[Preview, bool]) -> Preview:
-        preview, replayed = result
-        response.headers["Location"] = (
-            f"{PATH}/{preview.draft_id}/versions/{preview.version}/preview"
-        )
+    def receipt_headers(response: Response, location: str, replayed: bool) -> None:
+        response.headers["Location"] = location
         if replayed:
             response.headers["Idempotency-Replayed"] = "true"
+
+    def created(response: Response, result: tuple[Preview, bool]) -> Preview:
+        preview, replayed = result
+        receipt_headers(
+            response, f"{PATH}/{preview.draft_id}/versions/{preview.version}/preview", replayed
+        )
         return preview
 
     @app.post(PATH, status_code=201)
@@ -233,5 +263,58 @@ def create_app(
         actor: Annotated[Actor, Depends(authenticate)],
     ) -> Preview:
         return drafts.preview(actor, draft_id, version)
+
+    def delivery_service() -> Deliveries:
+        if deliveries is None:
+            raise DependencyUnavailable
+        return deliveries
+
+    @app.post(f"{PATH}/{{draft_id}}/versions/{{version}}/approval", status_code=201)
+    def approve(
+        request: Request,
+        response: Response,
+        draft_id: UUID,
+        version: Annotated[int, Path(ge=1, le=2**31 - 1)],
+        command: ApproveMessage,
+        actor: Annotated[Actor, Depends(authenticate)],
+    ) -> Approval:
+        result, replayed = delivery_service().approve(
+            actor, draft_id, version, command, idempotency_key(request), correlation(request)
+        )
+        receipt_headers(response, f"{PATH}/{draft_id}/versions/{version}/approval", replayed)
+        return result
+
+    @app.get(f"{PATH}/{{draft_id}}/versions/{{version}}/approval")
+    def approval(
+        draft_id: UUID,
+        version: Annotated[int, Path(ge=1, le=2**31 - 1)],
+        actor: Annotated[Actor, Depends(authenticate)],
+    ) -> Approval:
+        return delivery_service().approval(actor, draft_id, version)
+
+    @app.post(f"{PATH}/{{draft_id}}/versions/{{version}}/deliveries", status_code=201)
+    def deliver(
+        request: Request,
+        response: Response,
+        draft_id: UUID,
+        version: Annotated[int, Path(ge=1, le=2**31 - 1)],
+        command: DeliverMessage,
+        actor: Annotated[Actor, Depends(authenticate)],
+    ) -> DeliveryReceipt:
+        result, replayed = delivery_service().deliver(
+            actor, draft_id, version, command, idempotency_key(request), correlation(request)
+        )
+        receipt_headers(response, f"/v1/message-deliveries/{result.delivery_id}", replayed)
+        return result
+
+    @app.get("/v1/message-deliveries/{delivery_id}")
+    def receipt(
+        delivery_id: UUID, actor: Annotated[Actor, Depends(authenticate)]
+    ) -> DeliveryReceipt:
+        return delivery_service().receipt(actor, delivery_id)
+
+    @app.get("/v1/in-app-messages/{message_id}")
+    def inbox(message_id: UUID, actor: Annotated[Actor, Depends(authenticate)]) -> InboxMessage:
+        return delivery_service().inbox(actor, message_id)
 
     return app
