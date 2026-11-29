@@ -32,6 +32,13 @@ from careeros_communication.application.drafts import (
     ReviseDraft,
     VersionConflict,
 )
+from careeros_communication.application.notifications import (
+    Candidate,
+    Grouped,
+    Notifications,
+    Plan,
+    Scheduled,
+)
 
 OWNER = Actor(
     tenant_id=UUID(int=1),
@@ -108,12 +115,44 @@ def test_delivery_migration_keeps_existing_draft_on_rollback(engine: Engine) -> 
     created, _ = drafts.create(
         OWNER, CreateDraft.model_validate({"message": MESSAGE}), "existing-draft-0001"
     )
+    migrations.downgrade(to_delivery=True)
+    assert inspect(engine).has_table("message_deliveries")
+    assert not inspect(engine).has_table("notification_preferences")
+    assert not migrations.verify()
+    assert drafts.preview(OWNER, created.draft_id, 1) == created
+    migrations.apply_pending()
+    assert migrations.verify()
     migrations.downgrade(to_drafts=True)
     assert not inspect(engine).has_table("message_deliveries")
     assert not migrations.verify()
     assert drafts.preview(OWNER, created.draft_id, 1) == created
     migrations.apply_pending()
     assert migrations.verify()
+
+
+def test_equivalent_notifications_are_grouped_even_under_concurrency(engine: Engine) -> None:
+    SqlMigrations(engine).apply_pending()
+    instant = datetime(2026, 11, 29, 22, 30, tzinfo=UTC)
+    notifications = Notifications(SqlDrafts(engine), lambda: instant)
+    actor = OWNER.model_copy(update={"scopes": OWNER.scopes | {"notifications:plans:write"}})
+    barrier = Barrier(2, timeout=10)
+
+    def plan(number: int) -> Plan:
+        candidate = Candidate(
+            event_id=UUID(int=number),
+            category="relevant_opportunities",
+            subject_id=UUID(int=40),
+            equivalence_id=UUID(int=41),
+            occurred_at=instant,
+        )
+        barrier.wait()
+        return notifications.plan(actor, candidate, UUID(int=number + 100))[0]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = tuple(pool.map(plan, (50, 51)))
+    scheduled = next(item for item in results if isinstance(item.outcome, Scheduled))
+    grouped = next(item.outcome for item in results if isinstance(item.outcome, Grouped))
+    assert grouped.planned_event_id == scheduled.candidate.event_id
 
 
 def test_concurrent_confirmations_share_one_inbox_message(engine: Engine) -> None:

@@ -1,5 +1,6 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import timedelta
 from hashlib import blake2b
 from uuid import UUID
 
@@ -11,6 +12,8 @@ from careeros_communication.adapters.postgresql.migrations.runner import (
     message_approvals,
     message_deliveries,
     message_versions,
+    notification_plans,
+    notification_preferences,
 )
 from careeros_communication.application.delivery import Approval, Arrived, DeliveryReceipt
 from careeros_communication.application.drafts import (
@@ -20,6 +23,7 @@ from careeros_communication.application.drafts import (
     Preview,
     StoredVersion,
 )
+from careeros_communication.application.notifications import Candidate, Plan, Preferences, Scheduled
 from careeros_communication.domain.message import Contract
 
 
@@ -143,6 +147,56 @@ class OwnerDrafts:
                 in_app_message_id=message_id,
                 idempotency_key=key,
                 payload=receipt.model_dump_json(by_alias=True),
+            )
+        )
+
+    def preferences(self) -> Preferences | None:
+        return self._payload(notification_preferences, Preferences)
+
+    def save_preferences(self, preferences: Preferences) -> None:
+        table = notification_preferences
+        payload = preferences.model_dump_json(by_alias=True)
+        updated = self._connection.execute(
+            table.update()
+            .where(
+                table.c.tenant_id == self._owner["tenant_id"],
+                table.c.account_id == self._owner["account_id"],
+            )
+            .values(payload=payload)
+        )
+        if updated.rowcount == 0:
+            self._connection.execute(table.insert().values(**self._owner, payload=payload))
+
+    def notification_plan(self, event_id: UUID) -> Plan | None:
+        return self._payload(notification_plans, Plan, notification_plans.c.event_id == event_id)
+
+    def find_equivalent(self, candidate: Candidate, window: timedelta) -> UUID | None:
+        c = notification_plans.c
+        event_id: UUID | None = self._connection.scalar(
+            select(c.event_id)
+            .where(
+                c.tenant_id == self._owner["tenant_id"],
+                c.account_id == self._owner["account_id"],
+                c.category == candidate.category,
+                c.subject_id == candidate.subject_id,
+                c.equivalence_id == candidate.equivalence_id,
+                c.scheduled.is_(True),
+                c.occurred_at.between(
+                    candidate.occurred_at - window, candidate.occurred_at + window
+                ),
+            )
+            .order_by(c.occurred_at, c.event_id)
+            .limit(1)
+        )
+        return event_id
+
+    def insert_notification_plan(self, plan: Plan) -> None:
+        self._connection.execute(
+            notification_plans.insert().values(
+                **self._owner,
+                **plan.candidate.model_dump(),
+                scheduled=isinstance(plan.outcome, Scheduled),
+                payload=plan.model_dump_json(by_alias=True),
             )
         )
 

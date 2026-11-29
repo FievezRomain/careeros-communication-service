@@ -17,6 +17,7 @@ from careeros_communication.adapters.postgresql.migrations.runner import (
 from careeros_communication.adapters.postgresql.store import SqlDrafts
 from careeros_communication.application.delivery import Deliveries
 from careeros_communication.application.drafts import Drafts
+from careeros_communication.application.notifications import Notifications
 from careeros_communication.application.startup import StartCommunication
 
 
@@ -68,4 +69,5 @@ def create() -> FastAPI:
         identity,
         engine.dispose,
         deliveries=Deliveries(registry, InAppDelivery(), now),
+        notifications=Notifications(registry, now),
     )

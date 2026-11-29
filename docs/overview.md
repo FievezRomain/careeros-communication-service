@@ -75,6 +75,44 @@ Migration 0002 adds approvals and delivery records to the owned schema.
 The `downgrade --to-drafts` command preserves draft versions and removes
 approval and delivery records.
 
+## V1 notification preferences and planning
+
+`GET /v1/notification-preferences` uses `notifications:preferences:read`.
+The defaults enable all three categories and in-app routing. Telegram
+starts disabled. Default scheduling is immediate in UTC with no quiet hours.
+`PUT` uses `notifications:preferences:write` and takes a full settings object
+and `expectedRevision`. Enabling Telegram requires explicit
+`confirmTelegramOptIn: true` and records the opt-in time.
+An unchanged settings request preserves the current revision and receipt.
+A stale request that would change settings returns 409.
+
+Trusted internal consumers call `POST /v1/internal/notification-plans` with
+`notifications:plans:write` on an owner-bound token. Supply the source event
+UUID and occurrence time, category, related resource UUID and a stable
+equivalence UUID. Equivalent events share the category, subject and
+equivalence UUID. Events within fifteen minutes of a scheduled equivalent
+are grouped, even when received out of order. The identical event ID and
+candidate replay the original plan. A changed candidate for that ID is rejected.
+
+Quiet hours follow the selected IANA time zone, including windows across
+midnight. Scheduling uses the next valid local minute for a clock gap
+and the later instant for a repeated minute. Daily digests share a stable
+group ID for an owner and allowed delivery time. The planner returns only
+scheduling metadata, which V1-052 uses to introduce notification delivery.
+
+Before dispatch the consumer reads
+`GET /v1/internal/notification-plans/{eventId}` with
+`notifications:plans:read`. It returns the original plan and the current
+allowed channels and time. Option changes suppress or defer pending plans.
+Telegram additionally needs an active account link. Renewed Telegram consent
+does not restore a plan created before that consent.
+
+Migration 0003 adds preferences and opaque event receipts. These stay with
+the owned Communication records for durable replay. The planner stores
+no source documents, message text or contact details. Use
+`downgrade --to-delivery` to remove the preference and plan tables while
+preserving drafts, approvals and delivery receipts.
+
 ## Non-goals
 
 This service does not absorb responsibilities owned by another CareerOS service. Cross-service workflows are coordinated through explicit contracts rather than shared databases.

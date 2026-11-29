@@ -3,9 +3,12 @@ import argparse
 from pydantic import SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import (
+    Boolean,
     Column,
+    DateTime,
     Engine,
     ForeignKeyConstraint,
+    Index,
     Integer,
     MetaData,
     String,
@@ -20,7 +23,8 @@ from sqlalchemy import (
 )
 
 BASE = "0001_message_drafts"
-HEAD = "0002_approved_delivery"
+DELIVERY = "0002_approved_delivery"
+HEAD = "0003_notification_preferences"
 metadata = MetaData()
 ledger = Table("communication_schema", MetaData(), Column("revision", String(80), primary_key=True))
 message_versions = Table(
@@ -83,6 +87,37 @@ message_deliveries = Table(
 )
 
 
+notification_preferences = Table(
+    "notification_preferences",
+    metadata,
+    Column("tenant_id", Uuid(), primary_key=True),
+    Column("account_id", Uuid(), primary_key=True),
+    Column("payload", Text(), nullable=False),
+)
+notification_plans = Table(
+    "notification_plans",
+    metadata,
+    Column("tenant_id", Uuid(), primary_key=True),
+    Column("account_id", Uuid(), primary_key=True),
+    Column("event_id", Uuid(), primary_key=True),
+    Column("category", String(32), nullable=False),
+    Column("subject_id", Uuid(), nullable=False),
+    Column("equivalence_id", Uuid(), nullable=False),
+    Column("occurred_at", DateTime(timezone=True), nullable=False),
+    Column("scheduled", Boolean(), nullable=False),
+    Column("payload", Text(), nullable=False),
+    Index(
+        "ix_notification_plans_equivalence",
+        "tenant_id",
+        "account_id",
+        "category",
+        "subject_id",
+        "equivalence_id",
+        "occurred_at",
+    ),
+)
+
+
 class DatabaseSettings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env", extra="ignore", frozen=True, hide_input_in_errors=True
@@ -112,9 +147,12 @@ class SqlMigrations:
             if not revisions:
                 metadata.create_all(connection, checkfirst=False)
                 connection.execute(ledger.insert().values(revision=HEAD))
-            elif revisions == (BASE,):
-                message_approvals.create(connection)
-                message_deliveries.create(connection)
+            elif revisions in {(BASE,), (DELIVERY,)}:
+                if revisions == (BASE,):
+                    message_approvals.create(connection)
+                    message_deliveries.create(connection)
+                notification_preferences.create(connection)
+                notification_plans.create(connection)
                 connection.execute(ledger.update().values(revision=HEAD))
             elif revisions != (HEAD,):
                 raise RuntimeError("unexpected communication schema revision")
@@ -133,7 +171,7 @@ class SqlMigrations:
                 )
             )
 
-    def downgrade(self, *, to_drafts: bool = False) -> None:
+    def downgrade(self, *, to_drafts: bool = False, to_delivery: bool = False) -> None:
         with self._engine.begin() as connection:
             if connection.dialect.name == "postgresql":
                 connection.execute(text("SELECT pg_advisory_xact_lock(851290001)"))
@@ -143,10 +181,17 @@ class SqlMigrations:
                 return
             revisions: tuple[str, ...] = tuple(connection.scalars(select(ledger.c.revision)))
             if revisions == (HEAD,):
+                notification_plans.drop(connection)
+                notification_preferences.drop(connection)
+                connection.execute(ledger.update().values(revision=DELIVERY))
+                revisions = (DELIVERY,)
+            if to_delivery and revisions == (DELIVERY,):
+                return
+            if revisions == (DELIVERY,):
                 message_deliveries.drop(connection)
                 message_approvals.drop(connection)
                 connection.execute(ledger.update().values(revision=BASE))
-            elif revisions != (BASE,):
+            elif revisions != (BASE,) or to_delivery:
                 raise RuntimeError("unexpected communication schema revision")
             if not to_drafts:
                 message_versions.drop(connection)
@@ -156,17 +201,19 @@ class SqlMigrations:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Migrate the owned communication database")
     parser.add_argument("operation", choices=("upgrade", "downgrade"))
-    parser.add_argument("--to-drafts", action="store_true")
+    targets = parser.add_mutually_exclusive_group()
+    targets.add_argument("--to-drafts", action="store_true")
+    targets.add_argument("--to-delivery", action="store_true")
     args = parser.parse_args()
-    if args.to_drafts and args.operation != "downgrade":
-        parser.error("--to-drafts requires downgrade")
+    if (args.to_drafts or args.to_delivery) and args.operation != "downgrade":
+        parser.error("a rollback target requires downgrade")
     engine = create_engine(DatabaseSettings().communication_database_url.get_secret_value())
     try:
         migrations = SqlMigrations(engine)
         if args.operation == "upgrade":
             migrations.apply_pending()
             return int(not migrations.verify())
-        migrations.downgrade(to_drafts=args.to_drafts)
+        migrations.downgrade(to_drafts=args.to_drafts, to_delivery=args.to_delivery)
         return 0
     finally:
         engine.dispose()
