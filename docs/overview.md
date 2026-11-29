@@ -113,6 +113,52 @@ no source documents, message text or contact details. Use
 `downgrade --to-delivery` to remove the preference and plan tables while
 preserving drafts, approvals and delivery receipts.
 
+## V1 recommendation notifications and Telegram association
+
+`POST /v1/internal/recommendation-notifications/sync` uses an owner-bound
+token with `notifications:recommendations:sync` and
+`matching:recommendations:deliver`. Communication forwards that token to
+the trusted `MATCHING_API_BASE_URL`. Each call validates up to 50 events
+from the owned append-only outbox, records plans and updates the offset
+in one transaction. Retry a failed call with the same identity.
+The response gives the new offset and the delivery request IDs from the page.
+
+`GET /v1/notifications` requires `notifications:history:read`. It pages
+through due notices with a reason and a path to the pinned opportunity.
+A notice stores an opaque event ID, target version and routing references.
+The user's history shows a missing or revoked Telegram association
+without exposing the private destination.
+
+The trusted bot integration uses `notifications:telegram:bot` with
+`POST /v1/internal/telegram-link-challenges` after a verified private
+`/start`. It forwards only the update ID and matching sender/chat IDs.
+Supply `TELEGRAM_LINK_SIGNING_KEY` from the secret store. The returned
+code is valid for ten minutes and is delivered to the private chat by the
+bot workflow. The service stores a digest rather than the code itself.
+Replaying the same bot update during its active window returns the same
+code. Used and expired updates retain a replay marker. Their chat IDs
+are removed on consumption or during subsequent challenge maintenance.
+
+A signed-in person confirms with `POST /v1/telegram-link/confirm` and
+`confirmed: true`. They use `GET /v1/telegram-link` with
+`notifications:telegram:read` or `DELETE /v1/telegram-link` with
+`notifications:telegram:write`. Confirming also requires write scope.
+A private chat can be bound to one account at a time. A person revokes an
+existing association before replacing it. Telegram preferences remain a
+separate explicit choice.
+
+The relay discovers request IDs through synchronization or owned history.
+`GET /v1/internal/notification-delivery-requests/{requestId}` requires
+`notifications:delivery:read` on the owner-bound consumer identity.
+It checks current consent, link generation and timing immediately before
+returning a request with a reason, destination and CareerOS path. A digest
+uses one request ID per association and consent period. V1-053 uses that ID for delivery,
+retry and result reporting.
+
+Migration 0004 adds the relay offset, history, bot challenges and active
+associations. `downgrade --to-preferences` removes these tables while
+preserving preferences, plans, drafts and message delivery receipts.
+
 ## Non-goals
 
 This service does not absorb responsibilities owned by another CareerOS service. Cross-service workflows are coordinated through explicit contracts rather than shared databases.

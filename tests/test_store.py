@@ -7,6 +7,7 @@ from threading import Barrier
 from uuid import UUID
 
 import pytest
+from pydantic import SecretStr
 from sqlalchemy import URL, Engine, create_engine, inspect
 from sqlalchemy.engine import make_url
 
@@ -28,6 +29,7 @@ from careeros_communication.application.drafts import (
     Actor,
     CreateDraft,
     Drafts,
+    NotFound,
     Preview,
     ReviseDraft,
     VersionConflict,
@@ -39,6 +41,7 @@ from careeros_communication.application.notifications import (
     Plan,
     Scheduled,
 )
+from careeros_communication.application.telegram import BotStart, ConfirmLink, TelegramLinks
 
 OWNER = Actor(
     tenant_id=UUID(int=1),
@@ -70,6 +73,54 @@ def engine(tmp_path: Path) -> Iterator[Engine]:
     finally:
         migrations.downgrade()
         value.dispose()
+
+
+def test_notification_rollback_keeps_preferences_and_delivery(engine: Engine) -> None:
+    migrations = SqlMigrations(engine)
+    migrations.apply_pending()
+    migrations.downgrade(to_preferences=True)
+    tables = inspect(engine)
+    assert tables.has_table("notification_preferences")
+    assert tables.has_table("notification_plans")
+    assert tables.has_table("message_deliveries")
+    assert not tables.has_table("telegram_links")
+    assert not tables.has_table("notification_history")
+    assert not migrations.verify()
+    migrations.apply_pending()
+    assert migrations.verify()
+
+
+def test_only_one_account_can_consume_the_same_bot_challenge(engine: Engine) -> None:
+    SqlMigrations(engine).apply_pending()
+    instant = datetime(2026, 11, 29, 22, 30, tzinfo=UTC)
+    links = TelegramLinks(
+        SqlDrafts(engine), lambda: instant, SecretStr("synthetic-signing-material")
+    )
+    bot = Actor(
+        tenant_id=UUID(int=1),
+        account_id=UUID(int=90),
+        scopes=frozenset({"notifications:telegram:bot"}),
+    )
+    chat = 8123456
+    challenge = links.start(
+        bot, BotStart(update_id=1, chat_id=chat, sender_id=chat, chat_type="private")
+    )
+    barrier = Barrier(2, timeout=10)
+
+    def confirm(number: int) -> bool:
+        actor = Actor(
+            tenant_id=UUID(int=number),
+            account_id=UUID(int=number),
+            scopes=frozenset({"notifications:telegram:write"}),
+        )
+        barrier.wait()
+        try:
+            return links.confirm(actor, ConfirmLink(code=challenge.code, confirmed=True)).linked
+        except NotFound:
+            return False
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(confirm, (2, 3))) == [False, True]
 
 
 def test_owned_migration_is_repeatable_and_reversible(engine: Engine) -> None:

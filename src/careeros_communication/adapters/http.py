@@ -11,6 +11,7 @@ from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
 
+from careeros_communication.adapters.notification_routes import register_notification_routes
 from careeros_communication.application.delivery import (
     Approval,
     ApprovalAlreadyRecorded,
@@ -34,6 +35,12 @@ from careeros_communication.application.drafts import (
     ReviseDraft,
     VersionConflict,
 )
+from careeros_communication.application.notification_sync import (
+    DeliveryUnavailable,
+    InvalidHistoryCursor,
+    RecommendationNotifications,
+    SyncConflict,
+)
 from careeros_communication.application.notifications import (
     Candidate,
     EffectivePlan,
@@ -46,6 +53,7 @@ from careeros_communication.application.notifications import (
     UpdatePreferences,
 )
 from careeros_communication.application.startup import StartCommunication
+from careeros_communication.application.telegram import LinkConflict, StartConflict, TelegramLinks
 from careeros_communication.domain.message import Contract
 
 logger = logging.getLogger("careeros.communication")
@@ -109,6 +117,15 @@ FAILURES: dict[type[Exception], tuple[int, str, str]] = {
         "NOTIFICATION_EVENT_REUSED",
         "The event ID is already bound to another candidate.",
     ),
+    SyncConflict: (409, "NOTIFICATION_SYNC_CONFLICT", "Retry the owned synchronization."),
+    InvalidHistoryCursor: (400, "NOTIFICATION_CURSOR_INVALID", "Use a cursor from this history."),
+    DeliveryUnavailable: (
+        409,
+        "NOTIFICATION_DELIVERY_UNAVAILABLE",
+        "This request cannot be dispatched now.",
+    ),
+    LinkConflict: (409, "TELEGRAM_LINK_CONFLICT", "The Telegram association is unavailable."),
+    StartConflict: (409, "TELEGRAM_START_REUSED", "Start a new private bot conversation command."),
     InvalidKey: (400, "INVALID_IDEMPOTENCY_KEY", "Provide one valid Idempotency-Key header."),
     DependencyUnavailable: (
         503,
@@ -182,6 +199,8 @@ def create_app(
     *,
     deliveries: Deliveries | None = None,
     notifications: Notifications | None = None,
+    recommendation_notifications: RecommendationNotifications | None = None,
+    telegram_links: TelegramLinks | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -195,7 +214,7 @@ def create_app(
 
     app = FastAPI(
         title="CareerOS Communication API",
-        version="1.2.0",
+        version="1.3.0",
         lifespan=lifespan,
         openapi_url=None,
     )
@@ -378,4 +397,7 @@ def create_app(
     ) -> EffectivePlan:
         return notification_service().effective(actor, event_id)
 
+    register_notification_routes(
+        app, authenticate, correlation, recommendation_notifications, telegram_links
+    )
     return app
