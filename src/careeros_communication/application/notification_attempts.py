@@ -58,7 +58,8 @@ class DeliveryAttempt(Contract):
             case RateLimited(retry_after_seconds=delay):
                 if self.number >= MAX_ATTEMPTS:
                     return DeliveryProgress(state="failed")
-                assert self.reported_at is not None
+                if self.reported_at is None:
+                    return DeliveryProgress(state="uncertain")
                 return DeliveryProgress(
                     state="retry_scheduled", retry_at=self.reported_at + timedelta(seconds=delay)
                 )
