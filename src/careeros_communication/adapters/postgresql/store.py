@@ -13,6 +13,7 @@ from careeros_communication.adapters.postgresql.migrations.runner import (
     message_approvals,
     message_deliveries,
     message_versions,
+    notification_delivery_attempts,
     notification_history,
     notification_plans,
     notification_preferences,
@@ -28,6 +29,7 @@ from careeros_communication.application.drafts import (
     Preview,
     StoredVersion,
 )
+from careeros_communication.application.notification_attempts import DeliveryAttempt
 from careeros_communication.application.notification_sync import HistoryRecord
 from careeros_communication.application.notifications import Candidate, Plan, Preferences, Scheduled
 from careeros_communication.application.telegram import Challenge, TelegramLink
@@ -362,6 +364,46 @@ class OwnerDrafts:
 
     def delivery_group(self, request_id: UUID) -> tuple[HistoryRecord, ...]:
         return self._history(notification_history.c.request_id == request_id)
+
+    def delivery_attempt(
+        self, request_id: UUID, claim_id: UUID | None = None
+    ) -> DeliveryAttempt | None:
+        c = notification_delivery_attempts.c
+        query = select(c.payload).where(
+            c.tenant_id == self._owner["tenant_id"],
+            c.account_id == self._owner["account_id"],
+            c.request_id == request_id,
+        )
+        if claim_id is not None:
+            query = query.where(c.claim_id == claim_id)
+        payload = self._connection.scalar(query.order_by(c.attempt_number.desc()).limit(1))
+        return DeliveryAttempt.model_validate_json(payload) if payload is not None else None
+
+    def save_delivery_attempt(self, request_id: UUID, attempt: DeliveryAttempt) -> None:
+        table = notification_delivery_attempts
+        c = table.c
+        payload = attempt.model_dump_json()
+        if attempt.result is None:
+            self._connection.execute(
+                table.insert().values(
+                    **self._owner,
+                    request_id=request_id,
+                    attempt_number=attempt.number,
+                    claim_id=attempt.claim_id,
+                    payload=payload,
+                )
+            )
+        else:
+            self._connection.execute(
+                table.update()
+                .where(
+                    c.tenant_id == self._owner["tenant_id"],
+                    c.account_id == self._owner["account_id"],
+                    c.request_id == request_id,
+                    c.claim_id == attempt.claim_id,
+                )
+                .values(payload=payload)
+            )
 
 
 class SqlDrafts:

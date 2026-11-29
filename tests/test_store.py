@@ -102,7 +102,7 @@ def test_only_one_account_can_consume_the_same_bot_challenge(engine: Engine) -> 
         scopes=frozenset({"notifications:telegram:bot"}),
     )
     chat = 8123456
-    challenge = links.start(
+    challenge, _ = links.start(
         bot, BotStart(update_id=1, chat_id=chat, sender_id=chat, chat_type="private")
     )
     barrier = Barrier(2, timeout=10)
@@ -127,6 +127,12 @@ def test_owned_migration_is_repeatable_and_reversible(engine: Engine) -> None:
     migrations = SqlMigrations(engine)
     assert not migrations.verify()
     migrations.apply_pending()
+    migrations.apply_pending()
+    assert migrations.verify()
+    migrations.downgrade(to_history=True)
+    assert inspect(engine).has_table("notification_history")
+    assert not inspect(engine).has_table("notification_delivery_attempts")
+    assert not migrations.verify()
     migrations.apply_pending()
     assert migrations.verify()
     migrations.downgrade()
