@@ -32,6 +32,7 @@ from careeros_communication.application.drafts import (
     NotFound,
     Preview,
     ReviseDraft,
+    StoredVersion,
     VersionConflict,
 )
 from careeros_communication.application.notifications import (
@@ -266,3 +267,23 @@ def test_concurrent_confirmations_share_one_inbox_message(engine: Engine) -> Non
     result = first[0].outcome
     assert isinstance(result, Arrived)
     assert deliveries.inbox(actor, result.in_app_message_id).message == preview.message
+    exported = deliveries.export_versions(actor, None, 1)
+    assert len(exported.items) == 1
+    assert exported.items[0].preview == preview
+    assert exported.items[0].approval == approval
+    assert exported.items[0].delivery == first[0]
+    assert exported.next_after is None
+
+    for scope in ("tenant_id", "account_id"):
+        outsider = actor.model_copy(update={scope: UUID(int=99)})
+        with registry.write(outsider) as writer:
+            writer.insert(
+                StoredVersion(preview=preview, fingerprint=preview.content_sha256),
+                "create",
+                "foreign-draft-0001",
+            )
+        unrelated = deliveries.export_versions(outsider, None, 1)
+        assert len(unrelated.items) == 1
+        assert unrelated.items[0].preview == preview
+        assert unrelated.items[0].approval is None
+        assert unrelated.items[0].delivery is None

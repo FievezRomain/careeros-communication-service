@@ -47,6 +47,16 @@ Configure a service-owned `COMMUNICATION_DATABASE_URL` and the
 `OIDC_ISSUER`, `OIDC_AUDIENCE` and `OIDC_JWKS_URL`. Startup applies
 and verifies the PostgreSQL schema before readiness.
 
+## Message data export
+
+`GET /v1/message-drafts/export` requires `messages:drafts:read`. It pages through
+owned draft versions with their original previews, approval receipts and delivery
+receipts. The response uses `Cache-Control: no-store`. Pass the returned
+`nextAfter` fields as `afterDraftId` and `afterVersion`. A null cursor marks the
+last page. The default page size is 50 and the maximum is 100. API state for
+notification preferences, history and Telegram association remains available
+through their dedicated read endpoints.
+
 ## V1 approval and in-app delivery
 
 Approve the latest preview at

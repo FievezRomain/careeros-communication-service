@@ -75,6 +75,22 @@ class DeliveryReceipt(Contract):
     outcome: Outcome
 
 
+class MessageExportCursor(Contract):
+    draft_id: UUID
+    version: Version
+
+
+class ExportedMessageVersion(Contract):
+    preview: Preview
+    approval: Approval | None
+    delivery: DeliveryReceipt | None
+
+
+class MessageExportPage(Contract):
+    items: tuple[ExportedMessageVersion, ...]
+    next_after: MessageExportCursor | None
+
+
 class InboxMessage(Contract):
     message_id: UUID
     delivery_id: UUID
@@ -82,6 +98,10 @@ class InboxMessage(Contract):
     version: Version
     delivered_at: AwareDatetime
     message: Message
+
+
+class InvalidMessageExportCursor(Exception):
+    pass
 
 
 class ApprovalMismatch(Exception):
@@ -116,6 +136,10 @@ class DeliveryRegistry(Protocol):
     def get_approval(self, actor: Actor, draft_id: UUID, version: int) -> Approval | None: ...
     def get_delivery(self, actor: Actor, delivery_id: UUID) -> DeliveryReceipt | None: ...
     def get_inbox(self, actor: Actor, message_id: UUID) -> DeliveryReceipt | None: ...
+
+    def list_owned_versions(
+        self, actor: Actor, after: MessageExportCursor | None, limit: int
+    ) -> tuple[ExportedMessageVersion, ...]: ...
     def write(self, actor: Actor) -> AbstractContextManager[DeliveryWriter]: ...
 
 
@@ -226,6 +250,18 @@ class Deliveries:
             )
             writer.insert_delivery(receipt, key)
         return receipt, False
+
+    def export_versions(
+        self, actor: Actor, after: MessageExportCursor | None, limit: int
+    ) -> MessageExportPage:
+        _can_read(actor)
+        records = self._registry.list_owned_versions(actor, after, limit + 1)
+        items = records[:limit]
+        cursor = None
+        if len(records) > limit:
+            last = items[-1].preview
+            cursor = MessageExportCursor(draft_id=last.draft_id, version=last.version)
+        return MessageExportPage(items=items, next_after=cursor)
 
     def approval(self, actor: Actor, draft_id: UUID, version: int) -> Approval:
         _can_read(actor)
