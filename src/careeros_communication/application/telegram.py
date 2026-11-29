@@ -108,7 +108,7 @@ class TelegramLinks:
         self._now = now
         self._signing_key = signing_key
 
-    def start(self, actor: Actor, update: BotStart) -> IssuedChallenge:
+    def start(self, actor: Actor, update: BotStart) -> tuple[IssuedChallenge, bool]:
         if "notifications:telegram:bot" not in actor.scopes:
             raise Denied
         if self._signing_key is None:
@@ -130,7 +130,7 @@ class TelegramLinks:
                     or not compare_digest(prior.code_sha256, fingerprint)
                 ):
                     raise StartConflict
-                return IssuedChallenge(code=code, expires_at=prior.expires_at)
+                return IssuedChallenge(code=code, expires_at=prior.expires_at), True
             writer.redact_expired_chats(now)
             challenge = Challenge(
                 update_id=update.update_id,
@@ -139,7 +139,7 @@ class TelegramLinks:
                 expires_at=now + CHALLENGE_TTL,
             )
             writer.insert_challenge(challenge)
-            return IssuedChallenge(code=code, expires_at=challenge.expires_at)
+            return IssuedChallenge(code=code, expires_at=challenge.expires_at), False
 
     def confirm(self, actor: Actor, command: ConfirmLink) -> LinkStatus:
         if "notifications:telegram:write" not in actor.scopes:

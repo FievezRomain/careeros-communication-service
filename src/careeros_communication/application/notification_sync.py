@@ -2,11 +2,19 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager
 from datetime import datetime
 from typing import Annotated, Literal, Protocol
-from uuid import NAMESPACE_URL, UUID, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from pydantic import AwareDatetime, ConfigDict, Field, SecretStr
 
 from careeros_communication.application.drafts import Actor, Denied, DependencyUnavailable, NotFound
+from careeros_communication.application.notification_attempts import (
+    CLAIM_WINDOW,
+    AttemptState,
+    DeliveryAttempt,
+    DeliveryProgress,
+    DeliveryResult,
+    ResultConflict,
+)
 from careeros_communication.application.notifications import (
     Candidate,
     EffectivePlan,
@@ -23,7 +31,7 @@ from careeros_communication.domain.message import Contract
 PAGE_SIZE = 50
 RecommendationReason = Literal["new_matching_opportunity"]
 REASON: RecommendationReason = "new_matching_opportunity"
-DeliveryState = Literal["disabled", "link_required", "pending", "unavailable"]
+DeliveryState = Literal["disabled", "link_required", "pending", "unavailable"] | AttemptState
 
 
 class SyncConflict(Exception):
@@ -109,6 +117,14 @@ class NotificationDeliveryRequest(Contract):
     available_at: AwareDatetime
 
 
+class DeliveryGrant(Contract):
+    state: Literal["granted"] = "granted"
+    claim_id: UUID
+    attempt: int
+    expires_at: AwareDatetime
+    request: NotificationDeliveryRequest
+
+
 class RecommendationEvents(Protocol):
     def page(self, bearer: SecretStr, correlation_id: UUID, offset: int) -> RecommendationPage: ...
 
@@ -129,6 +145,12 @@ class HistoryWriter(NotificationWriter, Protocol):
     ) -> tuple[HistoryRecord, ...]: ...
 
     def delivery_group(self, request_id: UUID) -> tuple[HistoryRecord, ...]: ...
+
+    def delivery_attempt(
+        self, request_id: UUID, claim_id: UUID | None = None
+    ) -> DeliveryAttempt | None: ...
+
+    def save_delivery_attempt(self, request_id: UUID, attempt: DeliveryAttempt) -> None: ...
 
 
 class HistoryRegistry(Protocol):
@@ -174,6 +196,65 @@ def _telegram_window(
 
 def _target(item: HistoryRecord) -> str:
     return f"/app/jobs/{item.opportunity_version_id}"
+
+
+def _eligible_request(
+    writer: HistoryWriter, request_id: UUID, now: datetime
+) -> NotificationDeliveryRequest:
+    group = writer.delivery_group(request_id)
+    if not group:
+        raise NotFound
+    link = writer.telegram_link()
+    if link is None:
+        raise DeliveryUnavailable
+    preferences = writer.preferences() or Preferences()
+    ready: list[HistoryRecord] = []
+    deferred = False
+    for item in group:
+        plan = writer.notification_plan(item.notification_id)
+        window = _telegram_window(item, link, preferences, plan, now)
+        if window is None or window.available_at is None:
+            continue
+        if window.available_at > now:
+            deferred = True
+            continue
+        ready.append(item)
+    if not ready or deferred:
+        raise DeliveryUnavailable
+    return NotificationDeliveryRequest(
+        request_id=request_id,
+        recipient_reference=str(link.chat_id),
+        target_path=_target(ready[0]) if len(ready) == 1 else "/app/jobs",
+        notification_count=len(ready),
+        available_at=max(item.available_at for item in ready),
+    )
+
+
+def _history_state(
+    writer: HistoryWriter,
+    item: HistoryRecord,
+    link: TelegramLink | None,
+    preferences: Preferences,
+    now: datetime,
+) -> DeliveryState:
+    if not item.telegram_requested:
+        return "disabled"
+    if item.link_id is None:
+        return "link_required"
+    attempt = (
+        writer.delivery_attempt(item.delivery_request_id)
+        if item.delivery_request_id is not None
+        else None
+    )
+    progress = attempt.progress(now) if attempt is not None else None
+    if progress is not None and progress.state != "retry_scheduled":
+        return progress.state
+    window = _telegram_window(
+        item, link, preferences, writer.notification_plan(item.notification_id), now
+    )
+    if window is None:
+        return "unavailable"
+    return progress.state if progress is not None else "pending"
 
 
 class RecommendationNotifications:
@@ -258,26 +339,12 @@ class RecommendationNotifications:
             preferences = writer.preferences() or Preferences()
             items: list[NotificationItem] = []
             for item in rows[:limit]:
-                state: DeliveryState
-                if not item.telegram_requested:
-                    state = "disabled"
-                elif item.link_id is None:
-                    state = "link_required"
-                elif (
-                    _telegram_window(
-                        item, link, preferences, writer.notification_plan(item.notification_id), now
-                    )
-                    is not None
-                ):
-                    state = "pending"
-                else:
-                    state = "unavailable"
                 items.append(
                     NotificationItem(
                         notification_id=item.notification_id,
                         target_path=_target(item),
                         available_at=item.available_at,
-                        telegram_state=state,
+                        telegram_state=_history_state(writer, item, link, preferences, now),
                         delivery_request_id=item.delivery_request_id,
                     )
                 )
@@ -290,31 +357,46 @@ class RecommendationNotifications:
         if "notifications:delivery:read" not in actor.scopes:
             raise Denied
         with self._registry.write(actor) as writer:
-            group = writer.delivery_group(request_id)
-            if not group:
-                raise NotFound
-            link = writer.telegram_link()
-            if link is None:
-                raise DeliveryUnavailable
-            preferences = writer.preferences() or Preferences()
+            return _eligible_request(writer, request_id, self._now())
+
+    def claim(self, actor: Actor, request_id: UUID) -> DeliveryGrant | DeliveryProgress:
+        if "notifications:delivery:write" not in actor.scopes:
+            raise Denied
+        with self._registry.write(actor) as writer:
             now = self._now()
-            ready: list[HistoryRecord] = []
-            deferred = False
-            for item in group:
-                plan = writer.notification_plan(item.notification_id)
-                window = _telegram_window(item, link, preferences, plan, now)
-                if window is None or window.available_at is None:
-                    continue
-                if window.available_at > now:
-                    deferred = True
-                    continue
-                ready.append(item)
-            if not ready or deferred:
-                raise DeliveryUnavailable
-            return NotificationDeliveryRequest(
-                request_id=request_id,
-                recipient_reference=str(link.chat_id),
-                target_path=_target(ready[0]) if len(ready) == 1 else "/app/jobs",
-                notification_count=len(ready),
-                available_at=max(item.available_at for item in ready),
+            previous = writer.delivery_attempt(request_id)
+            if previous is not None:
+                progress = previous.progress(now)
+                if progress.retry_at is None or progress.retry_at > now:
+                    return progress
+            request = _eligible_request(writer, request_id, now)
+            attempt = DeliveryAttempt(
+                claim_id=uuid4(),
+                number=1 if previous is None else previous.number + 1,
+                expires_at=now + CLAIM_WINDOW,
             )
+            writer.save_delivery_attempt(request_id, attempt)
+            return DeliveryGrant(
+                claim_id=attempt.claim_id,
+                attempt=attempt.number,
+                expires_at=attempt.expires_at,
+                request=request,
+            )
+
+    def report(
+        self, actor: Actor, request_id: UUID, claim_id: UUID, result: DeliveryResult
+    ) -> DeliveryProgress:
+        if "notifications:delivery:write" not in actor.scopes:
+            raise Denied
+        with self._registry.write(actor) as writer:
+            attempt = writer.delivery_attempt(request_id, claim_id)
+            if attempt is None:
+                raise NotFound
+            now = self._now()
+            if attempt.result is not None:
+                if attempt.result != result:
+                    raise ResultConflict
+                return attempt.progress(now)
+            reported = attempt.model_copy(update={"result": result, "reported_at": now})
+            writer.save_delivery_attempt(request_id, reported)
+            return reported.progress(now)

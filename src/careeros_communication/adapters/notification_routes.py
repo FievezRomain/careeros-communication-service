@@ -6,7 +6,12 @@ from fastapi import Depends, FastAPI, Query, Request, Response
 from pydantic import SecretStr
 
 from careeros_communication.application.drafts import Actor, DependencyUnavailable
+from careeros_communication.application.notification_attempts import (
+    DeliveryProgress,
+    DeliveryResult,
+)
 from careeros_communication.application.notification_sync import (
+    DeliveryGrant,
     NotificationDeliveryRequest,
     NotificationHistory,
     RecommendationNotifications,
@@ -60,11 +65,31 @@ def register_notification_routes(
     ) -> NotificationDeliveryRequest:
         return inbox().request(actor, request_id)
 
+    @app.post(f"{INTERNAL}/notification-delivery-requests/{{request_id}}/claims")
+    def claim(
+        request_id: UUID, actor: Annotated[Actor, Depends(authenticate)]
+    ) -> DeliveryGrant | DeliveryProgress:
+        return inbox().claim(actor, request_id)
+
+    @app.post(
+        f"{INTERNAL}/notification-delivery-requests/{{request_id}}/claims/{{claim_id}}/result"
+    )
+    def report(
+        request_id: UUID,
+        claim_id: UUID,
+        result: DeliveryResult,
+        actor: Annotated[Actor, Depends(authenticate)],
+    ) -> DeliveryProgress:
+        return inbox().report(actor, request_id, claim_id, result)
+
     @app.post(f"{INTERNAL}/telegram-link-challenges", status_code=201)
     def bot_start(
-        command: BotStart, actor: Annotated[Actor, Depends(authenticate)]
+        command: BotStart, response: Response, actor: Annotated[Actor, Depends(authenticate)]
     ) -> IssuedChallenge:
-        return links().start(actor, command)
+        challenge, replayed = links().start(actor, command)
+        if replayed:
+            response.headers["Idempotency-Replayed"] = "true"
+        return challenge
 
     @app.post(f"{LINK}/confirm")
     def confirm(command: ConfirmLink, actor: Annotated[Actor, Depends(authenticate)]) -> LinkStatus:

@@ -35,6 +35,7 @@ from careeros_communication.application.drafts import (
     ReviseDraft,
     VersionConflict,
 )
+from careeros_communication.application.notification_attempts import ResultConflict
 from careeros_communication.application.notification_sync import (
     DeliveryUnavailable,
     InvalidHistoryCursor,
@@ -123,6 +124,11 @@ FAILURES: dict[type[Exception], tuple[int, str, str]] = {
         409,
         "NOTIFICATION_DELIVERY_UNAVAILABLE",
         "This request cannot be dispatched now.",
+    ),
+    ResultConflict: (
+        409,
+        "NOTIFICATION_DELIVERY_RESULT_CONFLICT",
+        "This claim already has a different result.",
     ),
     LinkConflict: (409, "TELEGRAM_LINK_CONFLICT", "The Telegram association is unavailable."),
     StartConflict: (409, "TELEGRAM_START_REUSED", "Start a new private bot conversation command."),

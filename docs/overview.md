@@ -155,9 +155,31 @@ returning a request with a reason, destination and CareerOS path. A digest
 uses one request ID per association and consent period. V1-053 uses that ID for delivery,
 retry and result reporting.
 
+A replay of an active bot update adds the `Idempotency-Replayed: true` header, so the bot can suppress a repeated code reply.
+
 Migration 0004 adds the relay offset, history, bot challenges and active
 associations. `downgrade --to-preferences` removes these tables while
 preserving preferences, plans, drafts and message delivery receipts.
+
+## V1 Telegram delivery attempts
+
+The trusted relay uses `notifications:delivery:write` on an owner-bound token.
+It posts to `/v1/internal/notification-delivery-requests/{requestId}/claims`.
+The service rechecks consent and timing under the owner's write lock and
+returns the private destination only on a new two-minute grant. Replaying
+a claim returns progress. An expired unresolved grant projects `uncertain`.
+
+Post the minimized result at the corresponding `/claims/{claimId}/result`.
+A repeated identical result returns the original disposition. A conflicting
+result returns 409. An explicit rate limit schedules a new eligibility check
+after its reported delay. The third rate limit ends delivery as failed.
+A rejection or uncertain outcome ends automatic attempts. Owned history shows
+the outcome even when the person later disconnects Telegram.
+
+Migration 0005 stores owner-scoped claims and results without Telegram chat
+references or message text. Keep the ledger across workflow redeployments to
+preserve replay safety. `downgrade --to-history` drops this ledger and is for
+controlled schema recovery with dispatch disabled.
 
 ## Non-goals
 

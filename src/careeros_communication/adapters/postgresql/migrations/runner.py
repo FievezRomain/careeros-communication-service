@@ -26,7 +26,8 @@ from sqlalchemy import (
 BASE = "0001_message_drafts"
 DELIVERY = "0002_approved_delivery"
 PREFERENCES = "0003_notification_preferences"
-HEAD = "0004_notification_history"
+HISTORY = "0004_notification_history"
+HEAD = "0005_notification_delivery_attempts"
 metadata = MetaData()
 ledger = Table("communication_schema", MetaData(), Column("revision", String(80), primary_key=True))
 message_versions = Table(
@@ -165,6 +166,17 @@ notification_sync_offsets = Table(
     Column("account_id", Uuid(), primary_key=True),
     Column("next_offset", BigInteger(), nullable=False),
 )
+notification_delivery_attempts = Table(
+    "notification_delivery_attempts",
+    metadata,
+    Column("tenant_id", Uuid(), primary_key=True),
+    Column("account_id", Uuid(), primary_key=True),
+    Column("request_id", Uuid(), primary_key=True),
+    Column("attempt_number", Integer(), primary_key=True),
+    Column("claim_id", Uuid(), nullable=False, unique=True),
+    Column("payload", Text(), nullable=False),
+)
+
 CHANNEL_TABLES = (
     telegram_link_challenges,
     telegram_links,
@@ -202,15 +214,17 @@ class SqlMigrations:
             if not revisions:
                 metadata.create_all(connection, checkfirst=False)
                 connection.execute(ledger.insert().values(revision=HEAD))
-            elif revisions in {(BASE,), (DELIVERY,), (PREFERENCES,)}:
+            elif revisions in {(BASE,), (DELIVERY,), (PREFERENCES,), (HISTORY,)}:
                 if revisions == (BASE,):
                     message_approvals.create(connection)
                     message_deliveries.create(connection)
-                if revisions != (PREFERENCES,):
+                if revisions in {(BASE,), (DELIVERY,)}:
                     notification_preferences.create(connection)
                     notification_plans.create(connection)
-                for table in CHANNEL_TABLES:
-                    table.create(connection)
+                if revisions != (HISTORY,):
+                    for table in CHANNEL_TABLES:
+                        table.create(connection)
+                notification_delivery_attempts.create(connection)
                 connection.execute(ledger.update().values(revision=HEAD))
             elif revisions != (HEAD,):
                 raise RuntimeError("unexpected communication schema revision")
@@ -230,7 +244,12 @@ class SqlMigrations:
             )
 
     def downgrade(
-        self, *, to_drafts: bool = False, to_delivery: bool = False, to_preferences: bool = False
+        self,
+        *,
+        to_drafts: bool = False,
+        to_delivery: bool = False,
+        to_preferences: bool = False,
+        to_history: bool = False,
     ) -> None:
         with self._engine.begin() as connection:
             if connection.dialect.name == "postgresql":
@@ -241,6 +260,14 @@ class SqlMigrations:
                 return
             revisions: tuple[str, ...] = tuple(connection.scalars(select(ledger.c.revision)))
             if revisions == (HEAD,):
+                notification_delivery_attempts.drop(connection)
+                connection.execute(ledger.update().values(revision=HISTORY))
+                revisions = (HISTORY,)
+            if to_history:
+                if revisions != (HISTORY,):
+                    raise RuntimeError("unexpected communication schema revision")
+                return
+            if revisions == (HISTORY,):
                 for table in reversed(CHANNEL_TABLES):
                     table.drop(connection)
                 connection.execute(ledger.update().values(revision=PREFERENCES))
@@ -274,9 +301,10 @@ def main() -> int:
     targets.add_argument("--to-drafts", action="store_true")
     targets.add_argument("--to-delivery", action="store_true")
     targets.add_argument("--to-preferences", action="store_true")
+    targets.add_argument("--to-history", action="store_true")
     args = parser.parse_args()
     if (
-        args.to_drafts or args.to_delivery or args.to_preferences
+        args.to_drafts or args.to_delivery or args.to_preferences or args.to_history
     ) and args.operation != "downgrade":
         parser.error("a rollback target requires downgrade")
     engine = create_engine(DatabaseSettings().communication_database_url.get_secret_value())
@@ -289,6 +317,7 @@ def main() -> int:
             to_drafts=args.to_drafts,
             to_delivery=args.to_delivery,
             to_preferences=args.to_preferences,
+            to_history=args.to_history,
         )
         return 0
     finally:
