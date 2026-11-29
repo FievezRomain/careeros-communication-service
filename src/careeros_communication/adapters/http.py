@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from typing import Annotated, Protocol, cast
 from uuid import UUID, uuid4
 
-from fastapi import Depends, FastAPI, Path, Request, Response
+from fastapi import Depends, FastAPI, Path, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
@@ -22,6 +22,9 @@ from careeros_communication.application.delivery import (
     DeliveryAlreadyRecorded,
     DeliveryReceipt,
     InboxMessage,
+    InvalidMessageExportCursor,
+    MessageExportCursor,
+    MessageExportPage,
 )
 from careeros_communication.application.drafts import (
     Actor,
@@ -120,6 +123,11 @@ FAILURES: dict[type[Exception], tuple[int, str, str]] = {
     ),
     SyncConflict: (409, "NOTIFICATION_SYNC_CONFLICT", "Retry the owned synchronization."),
     InvalidHistoryCursor: (400, "NOTIFICATION_CURSOR_INVALID", "Use a cursor from this history."),
+    InvalidMessageExportCursor: (
+        400,
+        "INVALID_MESSAGE_EXPORT_CURSOR",
+        "Use both cursor fields from your message export, or omit both.",
+    ),
     DeliveryUnavailable: (
         409,
         "NOTIFICATION_DELIVERY_UNAVAILABLE",
@@ -220,7 +228,7 @@ def create_app(
 
     app = FastAPI(
         title="CareerOS Communication API",
-        version="1.3.0",
+        version="1.4.0",
         lifespan=lifespan,
         openapi_url=None,
     )
@@ -322,6 +330,22 @@ def create_app(
         if deliveries is None:
             raise DependencyUnavailable
         return deliveries
+
+    @app.get(f"{PATH}/export")
+    def export_messages(
+        actor: Annotated[Actor, Depends(authenticate)],
+        after_draft_id: Annotated[UUID | None, Query(alias="afterDraftId")] = None,
+        after_version: Annotated[
+            int | None, Query(alias="afterVersion", ge=1, le=2**31 - 1)
+        ] = None,
+        limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    ) -> MessageExportPage:
+        after = None
+        if after_draft_id is not None and after_version is not None:
+            after = MessageExportCursor(draft_id=after_draft_id, version=after_version)
+        elif after_draft_id is not None or after_version is not None:
+            raise InvalidMessageExportCursor
+        return delivery_service().export_versions(actor, after, limit)
 
     @app.post(f"{PATH}/{{draft_id}}/versions/{{version}}/approval", status_code=201)
     def approve(

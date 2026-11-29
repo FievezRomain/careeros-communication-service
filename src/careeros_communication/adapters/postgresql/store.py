@@ -2,6 +2,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from hashlib import blake2b
+from typing import cast
 from uuid import UUID
 
 from sqlalchemy import Connection, Engine, Table, func, select, tuple_
@@ -21,7 +22,14 @@ from careeros_communication.adapters.postgresql.migrations.runner import (
     telegram_link_challenges,
     telegram_links,
 )
-from careeros_communication.application.delivery import Approval, Arrived, DeliveryReceipt
+from careeros_communication.application.delivery import (
+    Approval,
+    Arrived,
+    DeliveryReceipt,
+    ExportedMessageVersion,
+    InvalidMessageExportCursor,
+    MessageExportCursor,
+)
 from careeros_communication.application.drafts import (
     Actor,
     DependencyUnavailable,
@@ -54,6 +62,40 @@ class OwnerDrafts:
             message_versions.c.version == version,
         )
         return record.preview if record is not None else None
+
+    def list_owned_versions(
+        self, after: MessageExportCursor | None, limit: int
+    ) -> tuple[ExportedMessageVersion, ...]:
+        versions = message_versions.c
+        joined = message_versions.outerjoin(message_approvals).outerjoin(message_deliveries)
+        statement = (
+            select(
+                cast("ColumnElement[str]", versions.payload),
+                cast("ColumnElement[str | None]", message_approvals.c.payload),
+                cast("ColumnElement[str | None]", message_deliveries.c.payload),
+            )
+            .select_from(joined)
+            .where(*self._scope)
+            .order_by(versions.draft_id, versions.version)
+            .limit(limit)
+        )
+        if after is not None:
+            if self.get(after.draft_id, after.version) is None:
+                raise InvalidMessageExportCursor
+            statement = statement.where(
+                tuple_(versions.draft_id, versions.version) > tuple_(after.draft_id, after.version)
+            )
+
+        return tuple(
+            ExportedMessageVersion(
+                preview=StoredVersion.model_validate_json(payload).preview,
+                approval=Approval.model_validate_json(approval) if approval is not None else None,
+                delivery=DeliveryReceipt.model_validate_json(delivery)
+                if delivery is not None
+                else None,
+            )
+            for payload, approval, delivery in self._connection.execute(statement)
+        )
 
     def by_key(self, operation: Operation, key: str) -> StoredVersion | None:
         return self._find(
@@ -414,6 +456,15 @@ class SqlDrafts:
         try:
             with self._engine.connect() as connection:
                 return OwnerDrafts(connection, actor).get(draft_id, version)
+        except SQLAlchemyError:
+            raise DependencyUnavailable from None
+
+    def list_owned_versions(
+        self, actor: Actor, after: MessageExportCursor | None, limit: int
+    ) -> tuple[ExportedMessageVersion, ...]:
+        try:
+            with self._engine.connect() as connection:
+                return OwnerDrafts(connection, actor).list_owned_versions(after, limit)
         except SQLAlchemyError:
             raise DependencyUnavailable from None
 
