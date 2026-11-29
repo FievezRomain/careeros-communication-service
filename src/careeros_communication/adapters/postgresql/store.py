@@ -1,10 +1,11 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from hashlib import blake2b
 from uuid import UUID
 
-from sqlalchemy import Connection, Engine, Table, func, select
+from sqlalchemy import Connection, Engine, Table, func, select, tuple_
+from sqlalchemy.engine import ScalarResult
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -12,8 +13,12 @@ from careeros_communication.adapters.postgresql.migrations.runner import (
     message_approvals,
     message_deliveries,
     message_versions,
+    notification_history,
     notification_plans,
     notification_preferences,
+    notification_sync_offsets,
+    telegram_link_challenges,
+    telegram_links,
 )
 from careeros_communication.application.delivery import Approval, Arrived, DeliveryReceipt
 from careeros_communication.application.drafts import (
@@ -23,7 +28,9 @@ from careeros_communication.application.drafts import (
     Preview,
     StoredVersion,
 )
+from careeros_communication.application.notification_sync import HistoryRecord
 from careeros_communication.application.notifications import Candidate, Plan, Preferences, Scheduled
+from careeros_communication.application.telegram import Challenge, TelegramLink
 from careeros_communication.domain.message import Contract
 
 
@@ -199,6 +206,162 @@ class OwnerDrafts:
                 payload=plan.model_dump_json(by_alias=True),
             )
         )
+
+    def _challenge(self, condition: ColumnElement[bool]) -> Challenge | None:
+        c = telegram_link_challenges.c
+        statement = (
+            select(c.update_id, c.code_sha256, c.chat_id, c.expires_at, c.consumed)
+            .where(condition)
+            .with_for_update()
+        )
+        row = self._connection.execute(statement).mappings().one_or_none()
+        if row is None:
+            return None
+        values = dict(row)
+        expires = values["expires_at"]
+        if isinstance(expires, datetime) and expires.tzinfo is None:
+            values["expires_at"] = expires.replace(tzinfo=UTC)
+        return Challenge.model_validate(values)
+
+    def challenge_by_update(self, update_id: int) -> Challenge | None:
+        c = telegram_link_challenges.c
+        return self._challenge(
+            (c.tenant_id == self._owner["tenant_id"])
+            & (c.account_id == self._owner["account_id"])
+            & (c.update_id == update_id)
+        )
+
+    def challenge_by_digest(self, code_sha256: str) -> Challenge | None:
+        return self._challenge(telegram_link_challenges.c.code_sha256 == code_sha256)
+
+    def insert_challenge(self, challenge: Challenge) -> None:
+        self._connection.execute(
+            telegram_link_challenges.insert().values(**self._owner, **challenge.model_dump())
+        )
+
+    def redact_expired_chats(self, now: datetime) -> None:
+        table = telegram_link_challenges
+        self._connection.execute(
+            table.update()
+            .where(table.c.expires_at <= now, table.c.chat_id.is_not(None))
+            .values(chat_id=None)
+        )
+
+    def consume_challenge(self, code_sha256: str) -> None:
+        table = telegram_link_challenges
+        self._connection.execute(
+            table.update()
+            .where(table.c.code_sha256 == code_sha256)
+            .values(consumed=True, chat_id=None)
+        )
+
+    def telegram_link(self) -> TelegramLink | None:
+        return self._payload(telegram_links, TelegramLink)
+
+    def lock_telegram_chat(self, chat_id: int) -> None:
+        if self._connection.dialect.name == "postgresql":
+            scope = blake2b(str(chat_id).encode("ascii"), digest_size=8, person=b"telegram-link")
+            self._connection.execute(
+                select(
+                    func.pg_advisory_xact_lock(int.from_bytes(scope.digest(), "big", signed=True))
+                )
+            )
+
+    def telegram_chat_exists(self, chat_id: int) -> bool:
+        return (
+            self._connection.scalar(
+                select(telegram_links.c.chat_id).where(telegram_links.c.chat_id == chat_id)
+            )
+            is not None
+        )
+
+    def insert_telegram_link(self, link: TelegramLink) -> None:
+        self._connection.execute(
+            telegram_links.insert().values(
+                **self._owner, chat_id=link.chat_id, payload=link.model_dump_json(by_alias=True)
+            )
+        )
+
+    def delete_telegram_link(self) -> None:
+        table = telegram_links
+        self._connection.execute(
+            table.delete().where(
+                table.c.tenant_id == self._owner["tenant_id"],
+                table.c.account_id == self._owner["account_id"],
+            )
+        )
+
+    def recommendation_offset(self) -> int:
+        c = notification_sync_offsets.c
+        current: int | None = self._connection.scalar(
+            select(c.next_offset).where(
+                c.tenant_id == self._owner["tenant_id"], c.account_id == self._owner["account_id"]
+            )
+        )
+        return current or 0
+
+    def save_recommendation_offset(self, offset: int) -> None:
+        table = notification_sync_offsets
+        updated = self._connection.execute(
+            table.update()
+            .where(
+                table.c.tenant_id == self._owner["tenant_id"],
+                table.c.account_id == self._owner["account_id"],
+            )
+            .values(next_offset=offset)
+        )
+        if updated.rowcount == 0:
+            self._connection.execute(table.insert().values(**self._owner, next_offset=offset))
+
+    def history_item(self, notification_id: UUID) -> HistoryRecord | None:
+        return self._payload(
+            notification_history,
+            HistoryRecord,
+            notification_history.c.notification_id == notification_id,
+        )
+
+    def insert_history_item(self, item: HistoryRecord) -> None:
+        self._connection.execute(
+            notification_history.insert().values(
+                **self._owner,
+                notification_id=item.notification_id,
+                available_at=item.available_at,
+                request_id=item.delivery_request_id,
+                payload=item.model_dump_json(by_alias=True),
+            )
+        )
+
+    def _history(
+        self, *conditions: ColumnElement[bool], limit: int | None = None
+    ) -> tuple[HistoryRecord, ...]:
+        c = notification_history.c
+        statement = (
+            select(c.payload)
+            .where(
+                c.tenant_id == self._owner["tenant_id"],
+                c.account_id == self._owner["account_id"],
+                *conditions,
+            )
+            .order_by(c.available_at.desc(), c.notification_id.desc())
+            .limit(limit)
+        )
+        payloads: ScalarResult[str] = self._connection.scalars(statement)
+        return tuple(HistoryRecord.model_validate_json(row) for row in payloads)
+
+    def history_page(
+        self, now: datetime, after: HistoryRecord | None, limit: int
+    ) -> tuple[HistoryRecord, ...]:
+        c = notification_history.c
+        conditions = [c.available_at <= now]
+        if after is not None:
+            conditions.append(
+                tuple_(c.available_at, c.notification_id)
+                < tuple_(after.available_at, after.notification_id)
+            )
+        return self._history(*conditions, limit=limit)
+
+    def delivery_group(self, request_id: UUID) -> tuple[HistoryRecord, ...]:
+        return self._history(notification_history.c.request_id == request_id)
 
 
 class SqlDrafts:

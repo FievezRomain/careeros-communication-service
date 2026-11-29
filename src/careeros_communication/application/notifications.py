@@ -151,52 +151,7 @@ class Notifications:
         if "notifications:plans:write" not in actor.scopes:
             raise Denied
         with self._registry.write(actor) as writer:
-            prior = writer.notification_plan(candidate.event_id)
-            if prior is not None:
-                if prior.candidate != candidate:
-                    raise EventReplayConflict
-                return prior, True
-
-            preferences = writer.preferences() or Preferences()
-            now = self._now()
-            settings = preferences.settings
-            outcome: Suppressed | Grouped | Scheduled
-            channels = settings.channels.enabled()
-            if not settings.categories.enabled(candidate.category):
-                outcome = Suppressed(reason="category_disabled")
-            elif not channels:
-                outcome = Suppressed(reason="channels_disabled")
-            else:
-                existing = writer.find_equivalent(candidate, DEDUP_WINDOW)
-                if existing is not None:
-                    outcome = Grouped(planned_event_id=existing)
-                else:
-                    due = schedule(now, settings)
-                    digest_id = (
-                        uuid5(
-                            NAMESPACE_URL,
-                            f"urn:careeros:digest:{actor.tenant_id}:{actor.account_id}"
-                            f":{due.isoformat()}",
-                        )
-                        if isinstance(settings.digest, Daily)
-                        else None
-                    )
-                    outcome = Scheduled(
-                        channels=channels,
-                        available_at=due,
-                        digest_id=digest_id,
-                        telegram_link_required="telegram" in channels,
-                    )
-
-            plan = Plan(
-                candidate=candidate,
-                preferences_revision=preferences.revision,
-                recorded_at=now,
-                correlation_id=correlation_id,
-                outcome=outcome,
-            )
-            writer.insert_notification_plan(plan)
-            return plan, False
+            return record_plan(writer, actor, candidate, correlation_id, self._now())
 
     def effective(self, actor: Actor, event_id: UUID) -> EffectivePlan:
         if "notifications:plans:read" not in actor.scopes:
@@ -206,29 +161,84 @@ class Notifications:
             if plan is None:
                 raise NotFound
             current = writer.preferences() or Preferences()
-            settings = current.settings
-            channels: tuple[NotificationChannel, ...] = ()
-            available_at: datetime | None = None
-            outcome = plan.outcome
-            if isinstance(outcome, Scheduled) and settings.categories.enabled(
-                plan.candidate.category
-            ):
-                enabled = settings.channels.enabled()
-                consent = current.telegram_consented_at
-                telegram_allowed = consent is not None and consent <= plan.recorded_at
-                channels = tuple(
-                    channel
-                    for channel in outcome.channels
-                    if channel in enabled and (channel != "telegram" or telegram_allowed)
+            return effective_policy(plan, current, self._now())
+
+
+def record_plan(
+    writer: NotificationWriter,
+    actor: Actor,
+    candidate: Candidate,
+    correlation_id: UUID,
+    now: datetime,
+) -> tuple[Plan, bool]:
+    prior = writer.notification_plan(candidate.event_id)
+    if prior is not None:
+        if prior.candidate != candidate:
+            raise EventReplayConflict
+        return prior, True
+
+    preferences = writer.preferences() or Preferences()
+    settings = preferences.settings
+    outcome: Suppressed | Grouped | Scheduled
+    channels = settings.channels.enabled()
+    if not settings.categories.enabled(candidate.category):
+        outcome = Suppressed(reason="category_disabled")
+    elif not channels:
+        outcome = Suppressed(reason="channels_disabled")
+    else:
+        existing = writer.find_equivalent(candidate, DEDUP_WINDOW)
+        if existing is not None:
+            outcome = Grouped(planned_event_id=existing)
+        else:
+            due = schedule(now, settings)
+            digest_id = (
+                uuid5(
+                    NAMESPACE_URL,
+                    f"urn:careeros:digest:{actor.tenant_id}:{actor.account_id}:{due.isoformat()}",
                 )
-                if channels:
-                    check = max(outcome.available_at, self._now())
-                    allowed = next_allowed(check, settings)
-                    available_at = allowed if allowed > check else outcome.available_at
-            return EffectivePlan(
-                plan=plan,
-                current_revision=current.revision,
+                if isinstance(settings.digest, Daily)
+                else None
+            )
+            outcome = Scheduled(
                 channels=channels,
-                available_at=available_at,
+                available_at=due,
+                digest_id=digest_id,
                 telegram_link_required="telegram" in channels,
             )
+
+    plan = Plan(
+        candidate=candidate,
+        preferences_revision=preferences.revision,
+        recorded_at=now,
+        correlation_id=correlation_id,
+        outcome=outcome,
+    )
+    writer.insert_notification_plan(plan)
+    return plan, False
+
+
+def effective_policy(plan: Plan, current: Preferences, now: datetime) -> EffectivePlan:
+    settings = current.settings
+    channels: tuple[NotificationChannel, ...] = ()
+    available_at: datetime | None = None
+    outcome = plan.outcome
+    if isinstance(outcome, Scheduled) and settings.categories.enabled(plan.candidate.category):
+        enabled = settings.channels.enabled()
+        consent = current.telegram_consented_at
+        telegram_allowed = consent is not None and consent <= plan.recorded_at
+        channels = tuple(
+            channel
+            for channel in outcome.channels
+            if channel in enabled and (channel != "telegram" or telegram_allowed)
+        )
+        if channels:
+            check = max(outcome.available_at, now)
+            allowed = next_allowed(check, settings)
+            available_at = allowed if allowed > check else outcome.available_at
+    return EffectivePlan(
+        plan=plan,
+        current_revision=current.revision,
+        channels=channels,
+        available_at=available_at,
+        telegram_link_required="telegram" in channels,
+    )

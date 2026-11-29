@@ -3,6 +3,7 @@ import argparse
 from pydantic import SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     Column,
     DateTime,
@@ -24,7 +25,8 @@ from sqlalchemy import (
 
 BASE = "0001_message_drafts"
 DELIVERY = "0002_approved_delivery"
-HEAD = "0003_notification_preferences"
+PREFERENCES = "0003_notification_preferences"
+HEAD = "0004_notification_history"
 metadata = MetaData()
 ledger = Table("communication_schema", MetaData(), Column("revision", String(80), primary_key=True))
 message_versions = Table(
@@ -118,6 +120,59 @@ notification_plans = Table(
 )
 
 
+telegram_link_challenges = Table(
+    "telegram_link_challenges",
+    metadata,
+    Column("tenant_id", Uuid(), primary_key=True),
+    Column("account_id", Uuid(), primary_key=True),
+    Column("update_id", BigInteger(), primary_key=True),
+    Column("code_sha256", String(64), unique=True, nullable=False),
+    Column("chat_id", BigInteger(), nullable=True),
+    Column("expires_at", DateTime(timezone=True), nullable=False),
+    Column("consumed", Boolean(), nullable=False),
+    Index("ix_telegram_link_challenges_expiry", "expires_at"),
+)
+telegram_links = Table(
+    "telegram_links",
+    metadata,
+    Column("tenant_id", Uuid(), primary_key=True),
+    Column("account_id", Uuid(), primary_key=True),
+    Column("chat_id", BigInteger(), unique=True, nullable=False),
+    Column("payload", Text(), nullable=False),
+)
+notification_history = Table(
+    "notification_history",
+    metadata,
+    Column("tenant_id", Uuid(), primary_key=True),
+    Column("account_id", Uuid(), primary_key=True),
+    Column("notification_id", Uuid(), primary_key=True),
+    Column("available_at", DateTime(timezone=True), nullable=False),
+    Column("request_id", Uuid(), nullable=True),
+    Column("payload", Text(), nullable=False),
+    Index(
+        "ix_notification_history_available",
+        "tenant_id",
+        "account_id",
+        "available_at",
+        "notification_id",
+    ),
+    Index("ix_notification_history_request", "tenant_id", "account_id", "request_id"),
+)
+notification_sync_offsets = Table(
+    "notification_sync_offsets",
+    metadata,
+    Column("tenant_id", Uuid(), primary_key=True),
+    Column("account_id", Uuid(), primary_key=True),
+    Column("next_offset", BigInteger(), nullable=False),
+)
+CHANNEL_TABLES = (
+    telegram_link_challenges,
+    telegram_links,
+    notification_history,
+    notification_sync_offsets,
+)
+
+
 class DatabaseSettings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env", extra="ignore", frozen=True, hide_input_in_errors=True
@@ -147,12 +202,15 @@ class SqlMigrations:
             if not revisions:
                 metadata.create_all(connection, checkfirst=False)
                 connection.execute(ledger.insert().values(revision=HEAD))
-            elif revisions in {(BASE,), (DELIVERY,)}:
+            elif revisions in {(BASE,), (DELIVERY,), (PREFERENCES,)}:
                 if revisions == (BASE,):
                     message_approvals.create(connection)
                     message_deliveries.create(connection)
-                notification_preferences.create(connection)
-                notification_plans.create(connection)
+                if revisions != (PREFERENCES,):
+                    notification_preferences.create(connection)
+                    notification_plans.create(connection)
+                for table in CHANNEL_TABLES:
+                    table.create(connection)
                 connection.execute(ledger.update().values(revision=HEAD))
             elif revisions != (HEAD,):
                 raise RuntimeError("unexpected communication schema revision")
@@ -171,7 +229,9 @@ class SqlMigrations:
                 )
             )
 
-    def downgrade(self, *, to_drafts: bool = False, to_delivery: bool = False) -> None:
+    def downgrade(
+        self, *, to_drafts: bool = False, to_delivery: bool = False, to_preferences: bool = False
+    ) -> None:
         with self._engine.begin() as connection:
             if connection.dialect.name == "postgresql":
                 connection.execute(text("SELECT pg_advisory_xact_lock(851290001)"))
@@ -181,6 +241,15 @@ class SqlMigrations:
                 return
             revisions: tuple[str, ...] = tuple(connection.scalars(select(ledger.c.revision)))
             if revisions == (HEAD,):
+                for table in reversed(CHANNEL_TABLES):
+                    table.drop(connection)
+                connection.execute(ledger.update().values(revision=PREFERENCES))
+                revisions = (PREFERENCES,)
+            if to_preferences:
+                if revisions != (PREFERENCES,):
+                    raise RuntimeError("unexpected communication schema revision")
+                return
+            if revisions == (PREFERENCES,):
                 notification_plans.drop(connection)
                 notification_preferences.drop(connection)
                 connection.execute(ledger.update().values(revision=DELIVERY))
@@ -204,8 +273,11 @@ def main() -> int:
     targets = parser.add_mutually_exclusive_group()
     targets.add_argument("--to-drafts", action="store_true")
     targets.add_argument("--to-delivery", action="store_true")
+    targets.add_argument("--to-preferences", action="store_true")
     args = parser.parse_args()
-    if (args.to_drafts or args.to_delivery) and args.operation != "downgrade":
+    if (
+        args.to_drafts or args.to_delivery or args.to_preferences
+    ) and args.operation != "downgrade":
         parser.error("a rollback target requires downgrade")
     engine = create_engine(DatabaseSettings().communication_database_url.get_secret_value())
     try:
@@ -213,7 +285,11 @@ def main() -> int:
         if args.operation == "upgrade":
             migrations.apply_pending()
             return int(not migrations.verify())
-        migrations.downgrade(to_drafts=args.to_drafts, to_delivery=args.to_delivery)
+        migrations.downgrade(
+            to_drafts=args.to_drafts,
+            to_delivery=args.to_delivery,
+            to_preferences=args.to_preferences,
+        )
         return 0
     finally:
         engine.dispose()

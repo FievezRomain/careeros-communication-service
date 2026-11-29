@@ -1,13 +1,13 @@
 # CareerOS Communication Service
 
-Create and preview versioned message drafts, deliver approved messages in-app, and plan notifications from owned preferences.
+Create and preview versioned message drafts, deliver approved messages in-app, and consume recommendations for owned notification history and delivery requests.
 
 ## Scope
 
 - **Owns:** Message drafts, delivery attempts, provider references and notification preferences and plans.
 - **Inputs:** Authenticated message commands, preference changes and minimized notification events.
 - **Outputs:** Owned message previews, receipts and notification plans.
-- **Dependencies:** identity and the Communication PostgreSQL database.
+- **Dependencies:** identity, the Matching outbox API and the Communication PostgreSQL database.
 
 ## Safety baseline
 
