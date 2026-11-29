@@ -34,11 +34,24 @@ from careeros_communication.application.drafts import (
     ReviseDraft,
     VersionConflict,
 )
+from careeros_communication.application.notifications import (
+    Candidate,
+    EffectivePlan,
+    EventReplayConflict,
+    Notifications,
+    Plan,
+    Preferences,
+    PreferencesConflict,
+    TelegramConsentRequired,
+    UpdatePreferences,
+)
 from careeros_communication.application.startup import StartCommunication
 from careeros_communication.domain.message import Contract
 
 logger = logging.getLogger("careeros.communication")
 PATH = "/v1/message-drafts"
+PREFERENCES = "/v1/notification-preferences"
+PLANS = "/v1/internal/notification-plans"
 KEY = re.compile(r"[A-Za-z0-9._:-]{16,128}")
 
 
@@ -80,6 +93,21 @@ FAILURES: dict[type[Exception], tuple[int, str, str]] = {
         409,
         "DELIVERY_ALREADY_RECORDED",
         "This approved version already has a recorded delivery result.",
+    ),
+    PreferencesConflict: (
+        409,
+        "NOTIFICATION_PREFERENCES_CONFLICT",
+        "Reload the current notification preferences.",
+    ),
+    TelegramConsentRequired: (
+        409,
+        "TELEGRAM_CONSENT_REQUIRED",
+        "Confirm Telegram opt-in before enabling it.",
+    ),
+    EventReplayConflict: (
+        409,
+        "NOTIFICATION_EVENT_REUSED",
+        "The event ID is already bound to another candidate.",
     ),
     InvalidKey: (400, "INVALID_IDEMPOTENCY_KEY", "Provide one valid Idempotency-Key header."),
     DependencyUnavailable: (
@@ -153,6 +181,7 @@ def create_app(
     close: Callable[[], None],
     *,
     deliveries: Deliveries | None = None,
+    notifications: Notifications | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -166,7 +195,7 @@ def create_app(
 
     app = FastAPI(
         title="CareerOS Communication API",
-        version="1.0.0",
+        version="1.2.0",
         lifespan=lifespan,
         openapi_url=None,
     )
@@ -316,5 +345,37 @@ def create_app(
     @app.get("/v1/in-app-messages/{message_id}")
     def inbox(message_id: UUID, actor: Annotated[Actor, Depends(authenticate)]) -> InboxMessage:
         return delivery_service().inbox(actor, message_id)
+
+    def notification_service() -> Notifications:
+        if notifications is None:
+            raise DependencyUnavailable
+        return notifications
+
+    @app.get(PREFERENCES)
+    def preferences(actor: Annotated[Actor, Depends(authenticate)]) -> Preferences:
+        return notification_service().preferences(actor)
+
+    @app.put(PREFERENCES)
+    def update_preferences(
+        command: UpdatePreferences, actor: Annotated[Actor, Depends(authenticate)]
+    ) -> Preferences:
+        return notification_service().update(actor, command)
+
+    @app.post(PLANS, status_code=201)
+    def plan(
+        request: Request,
+        response: Response,
+        command: Candidate,
+        actor: Annotated[Actor, Depends(authenticate)],
+    ) -> Plan:
+        result, replayed = notification_service().plan(actor, command, correlation(request))
+        receipt_headers(response, f"{PLANS}/{result.candidate.event_id}", replayed)
+        return result
+
+    @app.get(f"{PLANS}/{{event_id}}")
+    def effective_plan(
+        event_id: UUID, actor: Annotated[Actor, Depends(authenticate)]
+    ) -> EffectivePlan:
+        return notification_service().effective(actor, event_id)
 
     return app
